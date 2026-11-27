@@ -10,9 +10,15 @@
 #   bash ops/docker/deploy.sh config           show how Compose reads the configuration
 #
 # deploy fast-forwards the checkout to its remote branch (never overwriting work
-# done by hand on the server), then builds while the running container keeps
-# serving. The container is replaced only if the image changed, and the previous
-# image comes back automatically when the new one does not answer /health.
+# done by hand on the server) and builds a candidate image while the running
+# container keeps serving. The container is replaced only if the image changed,
+# and the previous image comes back automatically when the new one does not
+# answer /health.
+#
+# Tags: gemrouter:current runs, gemrouter:previous is the rollback target and
+# gemrouter:<git hash> keeps every build. Images are always addressed by tag,
+# never by ID: with Docker's containerd image store an image that has lost its
+# last tag can no longer be referenced.
 set -euo pipefail
 
 # Work from the repository root, where .env lives, whatever the caller's directory.
@@ -36,6 +42,7 @@ require_env() {
 
 image_exists() { docker image inspect "$1" >/dev/null 2>&1; }
 image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
+untag() { docker image rm "$1" >/dev/null 2>&1 || true; }
 
 # Ask the app itself rather than Docker's health status, whose 30 s interval
 # would slow every deploy down.
@@ -53,6 +60,14 @@ wait_healthy() {
 switch_to() {
   docker tag "$1" "$IMAGE:current"
   compose up -d --no-build --force-recreate "$SERVICE"
+}
+
+build_candidate() {
+  local flags=()
+  # Without the default provenance attestation an unchanged build keeps the
+  # same image ID, so it is recognised as already in service.
+  if docker buildx version >/dev/null 2>&1; then flags+=(--provenance=false); fi
+  docker build "${flags[@]}" -f ops/docker/Dockerfile -t "$IMAGE:candidate" .
 }
 
 # Bring the checkout to the latest commit of the branch it follows.
@@ -81,53 +96,79 @@ update_code() {
 }
 
 deploy() {
-  update_code
+  if [[ "${GEMROUTER_DEPLOY_SKIP_PULL:-}" != 1 ]]; then
+    local before
+    before=$(git rev-parse HEAD 2>/dev/null || true)
+    update_code
+    # A pulled commit may have changed this very script: continue with the new version.
+    if [[ -n "$before" ]] && ! git diff --quiet "$before" HEAD -- ops/docker/deploy.sh; then
+      log "deploy script updated: continuing with the new version"
+      GEMROUTER_DEPLOY_SKIP_PULL=1 exec bash ops/docker/deploy.sh deploy
+    fi
+  fi
 
-  local rev running_id built_id previous_id
+  local rev
   rev=$(git rev-parse --short HEAD 2>/dev/null || echo manual)
   if [[ -n "$(git status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
     rev="$rev-dirty"
   fi
-  running_id=$(image_id "$IMAGE:current")
-  previous_id=$(image_id "$IMAGE:previous")
 
   log "building $rev (the running container keeps serving)"
-  compose build "$SERVICE"
-  built_id=$(image_id "$IMAGE:current")
-  docker tag "$IMAGE:current" "$IMAGE:$rev"
+  build_candidate
+  docker tag "$IMAGE:candidate" "$IMAGE:$rev"
 
-  if [[ -n "$running_id" && "$built_id" == "$running_id" ]]; then
-    log "image unchanged: $rev is already in service"
+  if image_exists "$IMAGE:current" && [[ "$(image_id "$IMAGE:candidate")" == "$(image_id "$IMAGE:current")" ]]; then
+    untag "$IMAGE:candidate"
+    log "image unchanged: making sure $rev is running"
     compose up -d --no-build "$SERVICE"
-    return 0
+    if wait_healthy; then
+      log "deploy ok: $rev (already in service)"
+      return 0
+    fi
+    log "no healthy answer within ${HEALTH_TIMEOUT_S}s: check 'bash ops/docker/deploy.sh logs'"
+    exit 1
   fi
-  if [[ -n "$running_id" ]]; then
-    docker tag "$running_id" "$IMAGE:previous"
+
+  # Rollback target: the image in service now. The old target is kept aside in
+  # case this attempt fails.
+  local had_current=0 had_previous=0
+  if image_exists "$IMAGE:previous"; then
+    docker tag "$IMAGE:previous" "$IMAGE:previous-before"
+    had_previous=1
   fi
+  if image_exists "$IMAGE:current"; then
+    docker tag "$IMAGE:current" "$IMAGE:previous"
+    had_current=1
+  fi
+  docker tag "$IMAGE:candidate" "$IMAGE:current"
+  untag "$IMAGE:candidate"
 
   log "starting the new container"
   compose up -d --no-build --force-recreate "$SERVICE"
   if wait_healthy; then
+    untag "$IMAGE:previous-before"
     log "deploy ok: $rev"
     return 0
   fi
 
   log "no healthy answer within ${HEALTH_TIMEOUT_S}s; last log lines:"
   docker logs --tail 40 "$CONTAINER" 2>&1 || true
-  if [[ -n "$running_id" ]]; then
+  if (( had_current )); then
     log "rolling back to the previous image"
-    switch_to "$running_id"
-    # Keep the rollback target of before this attempt.
-    if [[ -n "$previous_id" ]]; then
-      docker tag "$previous_id" "$IMAGE:previous"
+    switch_to "$IMAGE:previous"
+    if (( had_previous )); then
+      docker tag "$IMAGE:previous-before" "$IMAGE:previous"
     else
-      docker image rm "$IMAGE:previous" >/dev/null 2>&1 || true
+      untag "$IMAGE:previous"
     fi
+    untag "$IMAGE:previous-before"
     if wait_healthy; then
       log "rollback ok: the previous version is serving again"
     else
-      log "rollback started but the previous version is not healthy either: check 'docker logs $CONTAINER'"
+      log "rollback started but the previous version is not healthy either: check 'bash ops/docker/deploy.sh logs'"
     fi
+  else
+    log "no previous version to return to: fix the problem and deploy again"
   fi
   exit 1
 }
@@ -139,19 +180,23 @@ rollback() {
     docker images "$IMAGE" --format '  {{.Tag}}\t{{.CreatedSince}}'
     exit 1
   fi
-  local from
-  from=$(image_id "$IMAGE:current")
+  local had_current=0
+  if image_exists "$IMAGE:current"; then
+    docker tag "$IMAGE:current" "$IMAGE:rollback-from"
+    had_current=1
+  fi
   log "switching to $target"
   switch_to "$target"
   # The version just replaced becomes the rollback target, so a second
   # rollback undoes the first.
-  if [[ -n "$from" ]]; then
-    docker tag "$from" "$IMAGE:previous"
+  if (( had_current )); then
+    docker tag "$IMAGE:rollback-from" "$IMAGE:previous"
+    untag "$IMAGE:rollback-from"
   fi
   if wait_healthy; then
     log "rollback ok"
   else
-    log "no healthy answer within ${HEALTH_TIMEOUT_S}s: check 'docker logs $CONTAINER'"
+    log "no healthy answer within ${HEALTH_TIMEOUT_S}s: check 'bash ops/docker/deploy.sh logs'"
     exit 1
   fi
 }
@@ -162,7 +207,7 @@ restart() {
   if wait_healthy; then
     log "restart ok"
   else
-    log "no healthy answer within ${HEALTH_TIMEOUT_S}s: check 'docker logs $CONTAINER'"
+    log "no healthy answer within ${HEALTH_TIMEOUT_S}s: check 'bash ops/docker/deploy.sh logs'"
     exit 1
   fi
 }
