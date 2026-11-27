@@ -15,6 +15,8 @@ import { TelegramAlerts, readTelegramConfig } from './alerts/telegram.js';
 import { codexRequestPolicy } from './codex/request.js';
 import { applyBackup, buildBackup, summarizeBackupContents } from './lib/backup.js';
 import { registerPrivateBackupDownload } from './lib/privateBackupDownload.js';
+import { LoginThrottle } from './lib/loginThrottle.js';
+import { trustProxyOption } from './lib/trustProxy.js';
 import { buildCompatibilityRoutes, type ApiSurface } from './lib/compatibility.js';
 import {
   buildDiscoveredModelCatalog,
@@ -148,6 +150,8 @@ const llm = createLlmRouter({
 const appStore = new AppStore(config.appsStorePath);
 const audit = new AuditLogger(config.auditLogPath);
 const adminSessions = new AdminSessionStore(config.adminSessionTtlMs);
+// Five wrong dashboard logins from one address block it for 15 minutes.
+const dashboardLoginThrottle = new LoginThrottle({ maxFailures: 5, windowMs: 15 * 60_000 });
 const compatibility = new CompatibilityStore(config.compatibility.settingsStorePath, {
   defaultSurface: config.compatibility.defaultSurface,
   enabledSurfaces: config.compatibility.enabledSurfaces,
@@ -192,6 +196,10 @@ appStore.restrictAllowedModels(config.modelIds);
 
 const app = Fastify({
   logger: false,
+  // Behind a reverse proxy, request.ip and request.protocol come from its
+  // X-Forwarded-* headers; only the configured number of hops is trusted
+  // (0, the default, trusts none).
+  trustProxy: trustProxyOption(config.trustProxyHops),
   // Account initialization can include several bounded Codex RPCs (15s each).
   pluginTimeout: 120_000,
   requestIdHeader: 'x-request-id',
@@ -308,19 +316,25 @@ function getAdminSession(request: FastifyRequest) {
   return adminSessions.read(getAdminSessionId(request));
 }
 
-function setAdminCookie(reply: FastifyReply, sessionId: string): void {
+// Served over HTTPS (directly or through a proxy): the session cookie must
+// never travel over plain HTTP.
+function secureCookieSuffix(request: FastifyRequest): string {
+  return request.protocol === 'https' || readHeaderValue(request, 'x-forwarded-proto') === 'https' ? '; Secure' : '';
+}
+
+function setAdminCookie(request: FastifyRequest, reply: FastifyReply, sessionId: string): void {
   reply.header(
     'set-cookie',
     `${ADMIN_COOKIE_NAME}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(
       config.adminSessionTtlMs / 1000,
-    )}`,
+    )}${secureCookieSuffix(request)}`,
   );
 }
 
-function clearAdminCookie(reply: FastifyReply): void {
+function clearAdminCookie(request: FastifyRequest, reply: FastifyReply): void {
   reply.header(
     'set-cookie',
-    `${ADMIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`,
+    `${ADMIN_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${secureCookieSuffix(request)}`,
   );
 }
 
@@ -3132,15 +3146,31 @@ app.get('/admin', async (request, reply) =>
 app.get('/health', async (request) => getRuntimeSnapshot(request));
 
 async function handleDashboardLogin(request: FastifyRequest<{ Body: { token?: string; username?: string; password?: string } }>, reply: FastifyReply) {
+  // Behind a proxy request.ip is the real client only when GEMROUTER_TRUST_PROXY_HOPS is set.
+  const clientKey = request.ip || 'unknown';
+  const waitMs = dashboardLoginThrottle.retryAfterMs(clientKey);
+  if (waitMs > 0) {
+    audit.write({ type: 'admin.login.throttled', requestId: request.id, route: request.url, statusCode: 429 });
+    reply.header('retry-after', String(Math.ceil(waitMs / 1000)));
+    return sendError(reply, 429, {
+      message: 'Too many failed login attempts, try again later',
+      type: 'rate_limit_error',
+      code: 'login_throttled',
+    });
+  }
+
   const token = String(request.body?.token ?? '').trim();
   const username = String(request.body?.username ?? '').trim();
   const password = String(request.body?.password ?? '').trim();
 
-  const adminUser = token === config.adminToken
+  const adminUser = token && stableCompare(token, config.adminToken)
     ? { username: 'token-admin' }
     : findDashboardAdminUser(username, password);
 
   if (!adminUser) {
+    dashboardLoginThrottle.recordFailure(clientKey);
+    // Never log the supplied credentials or the client address.
+    audit.write({ type: 'admin.login.failed', requestId: request.id, route: request.url, statusCode: 401 });
     return sendError(reply, 401, {
       message: 'Invalid dashboard credentials',
       type: 'authentication_error',
@@ -3148,8 +3178,9 @@ async function handleDashboardLogin(request: FastifyRequest<{ Body: { token?: st
     });
   }
 
+  dashboardLoginThrottle.recordSuccess(clientKey);
   const sessionId = adminSessions.create({ username: adminUser.username });
-  setAdminCookie(reply, sessionId);
+  setAdminCookie(request, reply, sessionId);
   audit.write({
     type: 'admin.login',
     requestId: request.id,
@@ -3167,7 +3198,7 @@ async function handleDashboardLogin(request: FastifyRequest<{ Body: { token?: st
 
 async function handleDashboardLogout(request: FastifyRequest, reply: FastifyReply) {
   adminSessions.revoke(getAdminSessionId(request));
-  clearAdminCookie(reply);
+  clearAdminCookie(request, reply);
   return {
     ok: true,
   };

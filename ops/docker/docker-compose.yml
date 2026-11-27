@@ -28,6 +28,10 @@ services:
       GEMROUTER_ROOT_DIR: /app
       GEMROUTER_DATA_DIR: data
       GEMROUTER_CODEX_PRIVATE_DIR: /home/node/.local/share/gemrouter-personal-control
+      # The port is published on 127.0.0.1 only, so any request from outside
+      # arrives through the reverse proxy on the host (ops/nginx): trust its
+      # X-Forwarded-For/Proto for the client address and HTTPS detection.
+      GEMROUTER_TRUST_PROXY_HOPS: "1"
     # Host loopback only: Docker bypasses ufw for published ports, so never
     # publish 4024 on all interfaces. Other stacks (n8n) reach the router as
     # http://gemrouter:4024 by joining the network below, no published port.

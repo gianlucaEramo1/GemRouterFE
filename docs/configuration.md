@@ -11,6 +11,7 @@ All configuration is read from `.env`. Copy `.env.example` as your starting poin
 | `GEMROUTER_ROOT_DIR` | - | Absolute path to the repo root |
 | `GEMROUTER_DATA_DIR` | `data` | Writable runtime data directory |
 | `GEMROUTER_PUBLIC_BASE_URL` | - | Public URL used by the admin UI |
+| `GEMROUTER_TRUST_PROXY_HOPS` | `0` | Reverse proxies in front of the router whose `X-Forwarded-For`/`X-Forwarded-Proto` are trusted for the client address and HTTPS detection (set to `1` by the Docker Compose file) |
 
 ## Admin and auth
 

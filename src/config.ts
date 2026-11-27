@@ -43,6 +43,8 @@ export interface RuntimeConfig {
   codex: CodexConfig;
   host: string;
   port: number;
+  /** Reverse proxies in front of the router whose X-Forwarded-* headers are trusted (0 = none). */
+  trustProxyHops: number;
   rootDir: string;
   dataDir: string;
   dashboardEnabled: boolean;
@@ -500,6 +502,7 @@ export function loadConfig(
     codex,
     host: pick(env, 'HOST', 'GEMROUTER_HOST', 'BAIRBI_HOST', 'BARIBI_HOST') ?? '0.0.0.0',
     port: readNumber(env, 4024, 'PORT', 'GEMROUTER_PORT', 'BAIRBI_PORT', 'BARIBI_PORT'),
+    trustProxyHops: Math.floor(readNumber(env, 0, 'GEMROUTER_TRUST_PROXY_HOPS')),
     rootDir,
     dataDir,
     dashboardEnabled: readBoolean(

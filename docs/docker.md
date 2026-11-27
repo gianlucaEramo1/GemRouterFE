@@ -120,6 +120,63 @@ e visita `http://127.0.0.1:4024/admin`. Da lì:
 - **Apps and API Keys**: crea un'app `n8n` con **All configured models** e limiti
   adeguati ai tuoi flussi. La chiave viene mostrata una sola volta.
 
+### Pubblicarla su internet (nginx)
+
+[`ops/nginx/gemrouter.example.conf`](../ops/nginx/gemrouter.example.conf) pubblica
+**solo la dashboard**, con due serrature: una password chiesta da nginx prima di
+arrivare al router e il login della dashboard. Le API di inferenza (`/v1/chat/...`,
+`/v1/models`, ...) restano raggiungibili solo dalla rete Docker interna e da internet
+rispondono 404. In più:
+
+- HTTPS obbligatorio con redirect da HTTP, HSTS e intestazioni contro l'inclusione
+  della pagina in altri siti;
+- nginx limita i tentativi di login per indirizzo e il router blocca per 15 minuti un
+  indirizzo dopo 5 password sbagliate (il Compose imposta
+  `GEMROUTER_TRUST_PROXY_HOPS=1`, così il router vede l'indirizzo vero del client);
+- il cookie di sessione viaggia solo su HTTPS.
+
+Passi sul server, con `<dominio>` al posto del nome scelto (per esempio
+`gemrouter.example.com`):
+
+1. Crea il record DNS di `<dominio>` verso il server, come per gli altri siti.
+2. Ottieni il certificato:
+
+   ```bash
+   sudo certbot certonly --nginx -d <dominio>
+   ```
+
+3. Crea la password di nginx (utente a scelta; il comando chiede la password):
+
+   ```bash
+   printf '%s:%s\n' <utente> "$(openssl passwd -apr1)" | sudo tee /etc/nginx/gemrouter.htpasswd >/dev/null
+   sudo chown root:www-data /etc/nginx/gemrouter.htpasswd && sudo chmod 640 /etc/nginx/gemrouter.htpasswd
+   ```
+
+4. Installa la configurazione con il tuo dominio e attivala:
+
+   ```bash
+   sed 's/gemrouter.example.com/<dominio>/g' ops/nginx/gemrouter.example.conf | sudo tee /etc/nginx/sites-available/gemrouter.conf >/dev/null
+   sudo ln -s /etc/nginx/sites-available/gemrouter.conf /etc/nginx/sites-enabled/gemrouter.conf
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+
+   Se `nginx -t` segnala che `options-ssl-nginx.conf` o `ssl-dhparams.pem` non
+   esistono, sostituisci quelle due righe con le righe `ssl_` del sito già
+   funzionante sul server.
+
+5. Nel `.env` imposta `GEMROUTER_PUBLIC_BASE_URL=https://<dominio>` e lancia
+   `bash ops/docker/deploy.sh restart`.
+
+6. Verifica da un computer esterno:
+
+   ```bash
+   curl -sI https://<dominio>/admin | head -1          # 401: chiede la password di nginx
+   curl -sI -u <utente> https://<dominio>/v1/models | head -1   # 404: API non pubblicata
+   ```
+
+   Nel browser `https://<dominio>/admin` chiede prima la password di nginx e poi il
+   login della dashboard.
+
 ## Collegare n8n
 
 In n8n crea una credenziale **OpenAI** con:
