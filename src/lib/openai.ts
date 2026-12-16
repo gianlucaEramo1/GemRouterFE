@@ -18,6 +18,8 @@ export interface ChatCompletionsRequest {
   response_format?: Record<string, unknown>;
   n?: number;
   tools?: unknown[];
+  /** OpenAI search-model option; any object enables GemRouter web search. `query` is a GemRouter extension. */
+  web_search_options?: Record<string, unknown> | null;
 }
 
 export interface ResponsesRequest {
@@ -197,6 +199,21 @@ export function normalizeModelId(input: string | undefined): string {
   return normalizePublicModelId(input ?? DEFAULT_DIRECT_MODEL_IDS[0]);
 }
 
+const SEARCH_MODEL_SUFFIX = ':search';
+
+/** `gemini-3.5-flash:search` → base model plus the web-search flag. */
+export function splitSearchModelSuffix(input: string | undefined): { model: string; webSearch: boolean } {
+  const model = normalizeModelId(input);
+  if (!model.endsWith(SEARCH_MODEL_SUFFIX)) return { model, webSearch: false };
+  const base = model.slice(0, -SEARCH_MODEL_SUFFIX.length).trim();
+  if (!base) throw new Error('model is required before the :search suffix');
+  return { model: base, webSearch: true };
+}
+
+function isWebSearchTool(tool: unknown): boolean {
+  return Boolean(tool && typeof tool === 'object' && /^web_search/.test(String((tool as Record<string, unknown>).type ?? '')));
+}
+
 export function parseChatCompletionsRequest(body: ChatCompletionsRequest): {
   model: string;
   messages: LLMMessage[];
@@ -209,6 +226,8 @@ export function parseChatCompletionsRequest(body: ChatCompletionsRequest): {
   jsonSchema?: unknown;
   jsonPresentation: 'bare' | 'markdown_block';
   actionPolicy: SemanticActionPolicy;
+  webSearch: boolean;
+  webSearchQuery?: string;
 } {
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
     throw new Error('messages must be a non-empty array');
@@ -240,9 +259,16 @@ export function parseChatCompletionsRequest(body: ChatCompletionsRequest): {
           ? (responseFormat.json_schema as Record<string, unknown>).schema
           : undefined)
       : undefined;
+  const { model, webSearch: searchSuffix } = splitSearchModelSuffix(body.model);
+  const webSearchOptions = body.web_search_options && typeof body.web_search_options === 'object'
+    ? body.web_search_options
+    : null;
+  const explicitQuery = typeof webSearchOptions?.query === 'string' ? webSearchOptions.query.trim() : '';
 
   return {
-    model: normalizeModelId(body.model),
+    model,
+    webSearch: searchSuffix || webSearchOptions !== null,
+    ...(explicitQuery ? { webSearchQuery: explicitQuery } : {}),
     messages: prependSystemInstruction(messages, buildResponseFormatInstruction(body.response_format)),
     stream: body.stream === true,
     includeUsageChunk: body.stream_options?.include_usage === true,
@@ -268,8 +294,11 @@ export function parseResponsesRequest(body: ResponsesRequest): {
   jsonSchema?: unknown;
   jsonPresentation: 'bare' | 'markdown_block';
   actionPolicy: SemanticActionPolicy;
+  webSearch: boolean;
 } {
-  if (Array.isArray(body.tools) && body.tools.length > 0) {
+  const tools = Array.isArray(body.tools) ? body.tools : [];
+  // The hosted web_search tool is served by GemRouter itself; any other tool is unsupported.
+  if (tools.some((tool) => !isWebSearchTool(tool))) {
     throw new Error('Tool calling is not supported on this router surface');
   }
 
@@ -310,9 +339,11 @@ export function parseResponsesRequest(body: ResponsesRequest): {
           ? (responseFormat.json_schema as Record<string, unknown>).schema
           : undefined)
       : undefined;
+  const { model, webSearch: searchSuffix } = splitSearchModelSuffix(body.model);
 
   return {
-    model: normalizeModelId(body.model),
+    model,
+    webSearch: searchSuffix || tools.length > 0,
     messages: prependSystemInstruction(messages, buildResponseFormatInstruction(body.text?.format)),
     stream: body.stream === true,
     user: typeof body.user === 'string' ? body.user.trim() : undefined,
@@ -405,6 +436,10 @@ export function buildChatCompletionResponse(input: {
   usage?: UsageSummary;
   finishReason?: 'stop' | 'length' | 'content_filter';
   created?: number;
+  /** url_citation annotations for search-grounded answers. */
+  annotations?: Array<Record<string, unknown>>;
+  /** GemRouter extension describing the web search that grounded the answer. */
+  search?: Record<string, unknown>;
 }): Record<string, unknown> {
   return {
     id: input.id ?? `chatcmpl_${randomUUID().replace(/-/g, '')}`,
@@ -417,11 +452,13 @@ export function buildChatCompletionResponse(input: {
         message: {
           role: 'assistant',
           content: input.text,
+          ...(input.annotations ? { annotations: input.annotations } : {}),
         },
         finish_reason: input.finishReason ?? 'stop',
       },
     ],
     ...(input.usage ? { usage: input.usage } : {}),
+    ...(input.search ? { search: input.search } : {}),
   };
 }
 
@@ -441,6 +478,8 @@ export function buildResponsesApiResponse(input: {
   text: string;
   usage?: UsageSummary;
   createdAt?: number;
+  annotations?: Array<Record<string, unknown>>;
+  search?: Record<string, unknown>;
 }): Record<string, unknown> {
   const responseId = input.id ?? `resp_${randomUUID().replace(/-/g, '')}`;
   const messageId = `msg_${randomUUID().replace(/-/g, '')}`;
@@ -462,13 +501,14 @@ export function buildResponsesApiResponse(input: {
           {
             type: 'output_text',
             text: input.text,
-            annotations: [],
+            annotations: input.annotations ?? [],
           },
         ],
       },
     ],
     parallel_tool_calls: false,
     tools: [],
+    ...(input.search ? { search: input.search } : {}),
     usage: input.usage ? {
       input_tokens: input.usage.prompt_tokens,
       output_tokens: input.usage.completion_tokens,

@@ -1941,6 +1941,11 @@ export function renderAppShell(input: {
                   <label class="model-access-option"><input type="checkbox" name="codexFallbackEnabled" checked /><span>Quota depleted → authorized Gemini fallback</span></label>
                   <p class="footer-note">Also allow the GPT models in the list above. Requests can select thinking with reasoning_effort; available levels appear in Codex Backend Routing. Allow at least one Gemini model for fallback.</p>
                 </fieldset>
+                <fieldset>
+                  <legend>Web search</legend>
+                  <label class="model-access-option"><input type="checkbox" name="webSearchEnabled" /><span>Allow web search (Exa / Tavily) for this app</span></label>
+                  <p class="footer-note">Requests opt in with a <span class="mono">:search</span> model suffix (e.g. gemini-3.5-flash:search), <span class="mono">web_search_options</span>, or the Responses <span class="mono">web_search</span> tool. Each one spends the shared monthly search quota.</p>
+                </fieldset>
                 <label>
                   <span class="field-inline">Custom API key <span class="field-help" title="Optional. Empty = auto-generate. Ending in '_' (e.g. esempio_) = brand prefix, a random suffix is appended. A full value is stored verbatim.">?</span></span>
                   <input type="text" name="apiKey" placeholder="(optional) esempio_ = prefix · or a full key" autocomplete="off" />
@@ -1974,6 +1979,42 @@ export function renderAppShell(input: {
               </table>
             </div>
           </div>
+          </div>
+        </section>
+
+        <section class="panel section" id="web-search-section">
+          <div class="section-head">
+            <div>
+              <h3 class="section-title">${svgIcon('api')} Web Search</h3>
+              <p class="section-copy">Exa and Tavily free monthly allowances used by <span class="mono">:search</span> requests: remaining quota, failures and the latest searches. Allowances reset on the 1st of each month (UTC).</p>
+            </div>
+            <div class="section-head-actions">
+              <div id="web-search-pills" class="meta-row"></div>
+              <button type="button" class="secondary" id="web-search-clear-cooldown">Clear cooldowns</button>
+              <button type="button" class="secondary section-toggle" data-section-toggle="web-search-section-body" aria-controls="web-search-section-body" aria-expanded="true">
+                <span class="section-toggle-label">Collapse</span>
+                <span class="section-toggle-arrow" aria-hidden="true">▸</span>
+              </button>
+            </div>
+          </div>
+          <div id="web-search-section-body" class="section-body">
+            <div class="table-wrap">
+              <table class="table responsive-table web-search-provider-table">
+                <thead>
+                  <tr><th>Provider</th><th>Status</th><th>Monthly quota</th><th></th><th>This month</th><th>Today</th><th>Last error</th></tr>
+                </thead>
+                <tbody id="web-search-providers"></tbody>
+              </table>
+            </div>
+            <div class="table-wrap" style="margin-top:12px">
+              <table class="table responsive-table web-search-events-table">
+                <thead>
+                  <tr><th>When</th><th>App</th><th>Provider</th><th>Outcome</th><th>Results</th><th>Cost</th><th>Latency</th><th>Query</th></tr>
+                </thead>
+                <tbody id="web-search-events"></tbody>
+              </table>
+            </div>
+            <div id="web-search-status" class="footer-note" style="margin-top:8px"></div>
           </div>
         </section>
 
@@ -2165,6 +2206,11 @@ export function renderAppShell(input: {
       const appSubmit = appForm.querySelector('button[type="submit"]');
       const appsTable = document.getElementById('apps-table');
       const interactionsTable = document.getElementById('interactions-table');
+      const webSearchProviders = document.getElementById('web-search-providers');
+      const webSearchEvents = document.getElementById('web-search-events');
+      const webSearchPills = document.getElementById('web-search-pills');
+      const webSearchStatus = document.getElementById('web-search-status');
+      const webSearchClearButton = document.getElementById('web-search-clear-cooldown');
       const interactionsLimitSelect = document.getElementById('interactions-limit-select');
       const interactionsAppFilter = document.getElementById('interactions-app-filter');
       const allowedModelsPicker = document.getElementById('allowed-models-picker');
@@ -3742,6 +3788,7 @@ export function renderAppShell(input: {
         appForm.elements.codexEnabled.checked = app.codexEnabled === true;
         appForm.elements.codexReasoningEffort.value = app.codexReasoningEffort || 'high';
         appForm.elements.codexFallbackEnabled.checked = app.codexFallbackEnabled !== false;
+        appForm.elements.webSearchEnabled.checked = app.webSearchEnabled === true;
         appForm.elements.codexAccountId.value = app.codexAccountId || '';
         appForm.elements.codexAccountFallbackEnabled.value = typeof app.codexAccountFallbackEnabled === 'boolean' ? String(app.codexAccountFallbackEnabled) : '';
         appForm.elements.allowedOrigins.value = app.allowedOrigins.join(', ');
@@ -3760,7 +3807,8 @@ export function renderAppShell(input: {
 
       function renderApps(apps) {
         appsTable.innerHTML = apps.map(function(app) {
-          const badge = app.revokedAt ? '<span class="chip bad">revoked</span>' : '<span class="chip good">active</span>';
+          const badge = (app.revokedAt ? '<span class="chip bad">revoked</span>' : '<span class="chip good">active</span>') +
+            (app.webSearchEnabled === true && !app.revokedAt ? ' <span class="chip">web search</span>' : '');
           const actions = app.revokedAt
             ? '<button type="button" class="primary" data-action="activate" data-id="' + escapeHtml(app.id) + '">Activate</button>' +
               '<button type="button" class="bad" data-action="remove" data-id="' + escapeHtml(app.id) + '">Remove app</button>'
@@ -3855,6 +3903,20 @@ export function renderAppShell(input: {
 
         steps.push('<div class="footer-note">' + String(step++) + '. req ' + escapeHtml(requested) + '</div>');
 
+        if (item.webSearch) {
+          const search = item.webSearch;
+          const skipped = (Array.isArray(search.attempts) ? search.attempts : [])
+            .filter(function(attempt) { return attempt.status !== 'succeeded'; })
+            .map(function(attempt) { return attempt.provider + ' ' + attempt.code; });
+          const searchText = search.status === 'succeeded'
+            ? 'search ' + (search.provider || '?') + ' · ' + String(search.results || 0) + ' results'
+            : 'search failed · ' + (search.code || 'error');
+          steps.push(
+            '<div class="footer-note ' + (search.status === 'succeeded' ? 'good-text' : 'warn-text') + '">' +
+            String(step++) + '. ' + escapeHtml(searchText + (skipped.length ? ' (' + skipped.join(', ') + ')' : '')) + '</div>'
+          );
+        }
+
         if (requested !== startModel) {
           steps.push(
             '<div class="footer-note warn-text">' +
@@ -3907,6 +3969,98 @@ export function renderAppShell(input: {
           state.interactionAppFilter = '';
         }
         interactionsAppFilter.value = state.interactionAppFilter || '';
+      }
+
+      function formatSearchAmount(value, unit) {
+        const number = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+        if (unit === 'usd') return '$' + number.toFixed(number > 0 && number < 1 ? 3 : 2);
+        return fmtNumber(Math.round(number * 100) / 100);
+      }
+
+      function webSearchStatusChip(provider) {
+        switch (provider.status) {
+          case 'ready':
+            return '<span class="chip good">ready</span>';
+          case 'cooldown':
+            return '<span class="chip warn">cooldown</span><div class="footer-note">' + escapeHtml(String(provider.cooldownReason || '')) +
+              (provider.cooldownUntil ? ' · until ' + escapeHtml(formatTimestamp(provider.cooldownUntil)) : '') + '</div>';
+          case 'depleted':
+            return '<span class="chip bad">quota exhausted</span><div class="footer-note">reported by provider · until ' +
+              escapeHtml(formatTimestamp(provider.depletedUntil || provider.resetsAt)) + '</div>';
+          case 'budget_exhausted':
+            return '<span class="chip bad">budget used</span><div class="footer-note">local monthly budget reached</div>';
+          default:
+            return '<span class="chip">not configured</span><div class="footer-note">set the API key in .env</div>';
+        }
+      }
+
+      function renderWebSearch(snapshot) {
+        if (!webSearchProviders || !webSearchEvents) return;
+        const providers = snapshot && Array.isArray(snapshot.providers) ? snapshot.providers : [];
+        const recent = snapshot && Array.isArray(snapshot.recent) ? snapshot.recent : [];
+        if (webSearchPills) {
+          const ready = providers.filter(function(provider) { return provider.status === 'ready'; }).length;
+          webSearchPills.innerHTML =
+            '<span class="chip ' + (snapshot && snapshot.enabled ? 'good' : 'warn') + '">' + escapeHtml(snapshot && snapshot.enabled ? 'Search enabled' : 'Search not configured') + '</span>' +
+            '<span class="chip ' + (ready > 0 ? '' : 'warn') + '">' + escapeHtml(String(ready) + '/' + String(providers.length) + ' providers ready') + '</span>' +
+            '<span class="chip">' + escapeHtml('On failure: ' + String(snapshot && snapshot.onFailure || 'error')) + '</span>';
+        }
+        webSearchProviders.innerHTML = providers.map(function(provider) {
+          const percent = typeof provider.percentUsed === 'number' ? provider.percentUsed : 0;
+          const meterClass = percent >= 100 ? 'bad' : percent > 75 ? 'warn' : 'good';
+          const unitLabel = provider.unit === 'usd' ? '' : ' credits';
+          const left = typeof provider.estimatedSearchesLeft === 'number' ? ' · ≈' + fmtNumber(provider.estimatedSearchesLeft) + ' searches left' : '';
+          return '<tr>' +
+            '<td data-label="Provider"><strong>' + escapeHtml(provider.label || provider.id) + '</strong><div class="footer-note">' + escapeHtml(String(provider.mode || '')) + '</div></td>' +
+            '<td data-label="Status">' + webSearchStatusChip(provider) + '</td>' +
+            '<td data-label="Monthly quota">' + escapeHtml(formatSearchAmount(provider.used, provider.unit) + ' / ' + formatSearchAmount(provider.budget, provider.unit) + unitLabel) +
+              '<div class="footer-note">' + escapeHtml(formatSearchAmount(provider.remaining, provider.unit) + unitLabel + ' left' + left) + '</div>' +
+              '<div class="footer-note">resets ' + escapeHtml(formatTimestamp(provider.resetsAt)) + '</div></td>' +
+            '<td data-label=""><div class="quota-meter ' + meterClass + '" title="' + escapeHtml(String(percent)) + '% used"><span style="width:' + escapeHtml(String(percent)) + '%"></span></div></td>' +
+            '<td data-label="This month">' + escapeHtml(fmtNumber(provider.monthRequests)) + ' req' +
+              '<div class="footer-note ' + (provider.monthFailures ? 'warn-text' : '') + '">' + escapeHtml(fmtNumber(provider.monthFailures)) + ' failed</div></td>' +
+            '<td data-label="Today">' + escapeHtml(fmtNumber(provider.todayRequests)) + ' req' +
+              '<div class="footer-note ' + (provider.todayFailures ? 'warn-text' : '') + '">' + escapeHtml(fmtNumber(provider.todayFailures)) + ' failed</div></td>' +
+            '<td data-label="Last error">' + (provider.lastErrorCode
+              ? escapeHtml(provider.lastErrorCode) + '<div class="footer-note">' + escapeHtml(String(provider.lastError || '')) + '</div>' +
+                '<div class="footer-note">' + escapeHtml(formatTimestamp(provider.lastFailureAt)) + '</div>'
+              : '<span class="muted">none</span>') + '</td>' +
+          '</tr>';
+        }).join('') || '<tr><td colspan="7" class="muted">Web search is not configured.</td></tr>';
+        webSearchEvents.innerHTML = recent.map(function(event) {
+          const outcome = event.status === 'succeeded'
+            ? '<span class="chip good">ok</span>'
+            : '<span class="chip bad">failed</span><div class="footer-note">' + escapeHtml(String(event.code || '')) +
+              (event.statusCode ? ' [' + escapeHtml(String(event.statusCode)) + ']' : '') + '</div>' +
+              (event.message ? '<div class="footer-note">' + escapeHtml(String(event.message)) + '</div>' : '');
+          const cost = typeof event.cost === 'number' ? formatSearchAmount(event.cost, event.unit) + (event.unit === 'usd' ? '' : ' cr') : '—';
+          return '<tr>' +
+            '<td data-label="When">' + escapeHtml(new Date(event.at).toLocaleString()) + '</td>' +
+            '<td data-label="App">' + escapeHtml(event.appName || event.appId || '—') + '</td>' +
+            '<td data-label="Provider">' + escapeHtml(event.provider || 'all providers') + '</td>' +
+            '<td data-label="Outcome">' + outcome + '</td>' +
+            '<td data-label="Results">' + escapeHtml(typeof event.results === 'number' ? String(event.results) : '—') + '</td>' +
+            '<td data-label="Cost">' + escapeHtml(cost) + '</td>' +
+            '<td data-label="Latency">' + escapeHtml(typeof event.latencyMs === 'number' ? String(event.latencyMs) + ' ms' : '—') + '</td>' +
+            '<td data-label="Query">' + escapeHtml(event.queryExcerpt || '') + '</td>' +
+          '</tr>';
+        }).join('') || '<tr><td colspan="8" class="muted">No web searches yet.</td></tr>';
+      }
+
+      if (webSearchClearButton) {
+        webSearchClearButton.addEventListener('click', async function() {
+          webSearchClearButton.disabled = true;
+          if (webSearchStatus) webSearchStatus.textContent = 'Clearing cooldowns…';
+          try {
+            const data = await request('/admin/search/clear-cooldown', { method: 'POST', body: JSON.stringify({}) });
+            renderWebSearch(data.webSearch);
+            if (webSearchStatus) webSearchStatus.textContent = 'Cooldowns cleared. The local monthly budget still applies.';
+          } catch (error) {
+            if (webSearchStatus) webSearchStatus.textContent = error.message;
+          } finally {
+            webSearchClearButton.disabled = false;
+          }
+        });
       }
 
       function renderInteractions(summary) {
@@ -4001,6 +4155,7 @@ export function renderAppShell(input: {
           renderApps(data.apps);
           fillInteractionAppFilter();
           renderInteractions(state.adminStats);
+          renderWebSearch(data.webSearch || null);
           if (editingAppId && appFormSnapshotCurrent && !state.appFormDirty && !state.appSaveInFlight) {
             const editingApp = data.apps.find(function(app) { return app.id === editingAppId; });
             if (editingApp) {
@@ -4351,6 +4506,7 @@ export function renderAppShell(input: {
           codexEnabled: form.get('codexEnabled') === 'on',
           codexReasoningEffort: form.get('codexReasoningEffort'),
           codexFallbackEnabled: form.get('codexFallbackEnabled') === 'on',
+          webSearchEnabled: form.get('webSearchEnabled') === 'on',
           codexAccountId: form.get('codexAccountId') || null,
           codexAccountFallbackEnabled: form.get('codexAccountFallbackEnabled') === '' ? null : form.get('codexAccountFallbackEnabled') === 'true',
           allowedModels: getAllowedModelSelection(),

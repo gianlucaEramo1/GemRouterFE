@@ -81,6 +81,10 @@ import { AdminSessionStore } from './store/adminSessions.js';
 import { AppStore, type ApiAppRecord } from './store/appStore.js';
 import { CompatibilityStore } from './store/compatibilityStore.js';
 import { InteractionStore } from './store/interactions.js';
+import { chatCompletionAnnotations, responsesAnnotations } from './search/augment.js';
+import { prepareWebSearch, WebSearchRequestError, type PreparedWebSearch } from './search/requests.js';
+import { createWebSearchService } from './search/service.js';
+import type { WebSearchInteractionSummary } from './search/types.js';
 import { renderAppShell } from './ui.js';
 
 const PROJECT_NAME = 'GemRouter';
@@ -157,6 +161,7 @@ const compatibility = new CompatibilityStore(config.compatibility.settingsStoreP
   enabledSurfaces: config.compatibility.enabledSurfaces,
 });
 const interactions = new InteractionStore(config.interactionsStorePath);
+const webSearch = createWebSearchService(config.webSearch);
 const codexRuntime = new ManagedCodexRuntime(config.rootDir, config.codex.enabled && config.codex.managedRuntime);
 const telegramAlerts = new TelegramAlerts(readTelegramConfig(), path.join(config.codex.privateDirectory, 'telegram-alert-state.json'));
 const codexCatalogPath = path.join(config.dataDir, 'codex-catalog.json');
@@ -1000,6 +1005,7 @@ function recordInteraction(input: {
   response?: Partial<LLMResponse>;
   llmError?: unknown;
   error?: string;
+  webSearch?: WebSearchInteractionSummary;
 }): void {
   const response = input.response ?? buildInteractionResponseFromError(input.llmError);
   const usage = input.usage ?? (response?.backend === 'codex' ? responseUsage(input.messages, '', response) : undefined);
@@ -1029,8 +1035,33 @@ function recordInteraction(input: {
     finishReason: response?.finishReason,
     policyFallbackReason: input.policyFallbackReason,
     fallbackAttempts: response?.fallbackAttempts,
+    webSearch: input.webSearch
+      ?? (input.llmError instanceof WebSearchRequestError ? input.llmError.summary : undefined),
     error: input.error,
   });
+}
+
+/** Runs the app-authorized web search and returns the grounded messages for the model. */
+async function prepareRequestWebSearch(
+  request: FastifyRequest,
+  appRecord: ApiAppRecord,
+  messages: LLMMessage[],
+  explicitQuery?: string,
+): Promise<PreparedWebSearch> {
+  return prepareWebSearch({
+    service: webSearch,
+    onFailure: config.webSearch.onFailure,
+    enabledForApp: appRecord.webSearchEnabled === true,
+    app: { id: appRecord.id, name: appRecord.name },
+    requestId: request.id,
+    messages,
+    explicitQuery,
+  });
+}
+
+function applyWebSearchHeaders(reply: FastifyReply, search: PreparedWebSearch | null): void {
+  if (!search) return;
+  for (const [name, value] of Object.entries(search.headers)) reply.header(name, value);
 }
 
 function buildInteractionResponseFromError(error: unknown): Partial<LLMResponse> | undefined {
@@ -1246,6 +1277,15 @@ function mapLlmErrorToHttp(error: unknown): {
   code: string;
   message: string;
 } {
+  if (error instanceof WebSearchRequestError) {
+    return {
+      statusCode: error.statusCode,
+      type: error.statusCode === 429 ? 'rate_limit_error' : error.statusCode === 403 ? 'permission_error'
+        : error.statusCode === 400 ? 'invalid_request_error' : 'server_error',
+      code: error.code,
+      message: error.message,
+    };
+  }
   if (error instanceof LLMProviderError) {
     const statusCode = error.options.statusCode ?? 502;
     if (error.backend === 'codex') return {
@@ -1758,6 +1798,12 @@ function unknownAllowedModels(values: unknown): string[] {
   )];
 }
 
+function validateWebSearchAppPolicy(body: Record<string, unknown>): void {
+  if (body.webSearchEnabled !== undefined && typeof body.webSearchEnabled !== 'boolean') {
+    throw Object.assign(new Error('Invalid web search app policy: webSearchEnabled must be a boolean.'), { statusCode: 400 });
+  }
+}
+
 function validateCodexAppPolicy(body: Record<string, unknown>): void {
   if (['codexEnabled', 'codexFallbackEnabled'].some((key) => body[key] !== undefined && typeof body[key] !== 'boolean')
     || (body.codexAccountId !== undefined && body.codexAccountId !== null && body.codexAccountId !== 'account-1' && body.codexAccountId !== 'account-2')
@@ -1943,6 +1989,7 @@ async function handleChatCompletionsRequest(
     });
   }
 
+  let search: PreparedWebSearch | null = null;
   try {
     const resolvedModel = resolveTextModelForApp(access.app, parsed.model);
     if (!resolvedModel) {
@@ -1953,6 +2000,10 @@ async function handleChatCompletionsRequest(
         param: 'model',
       });
     }
+    if (parsed.webSearch) {
+      search = await prepareRequestWebSearch(request, access.app, parsed.messages, parsed.webSearchQuery);
+    }
+    const llmMessages = search?.messages ?? parsed.messages;
     const sessionOptions = buildRequestLlmOptions({
       request,
       reply, appRecord: access.app,
@@ -1975,9 +2026,10 @@ async function handleChatCompletionsRequest(
     });
 
     if (!parsed.stream) {
-      const response = await llm.chat(parsed.messages, sessionOptions);
+      const response = await llm.chat(llmMessages, sessionOptions);
       applyBackendHeaders(reply, withFallbackReason(response, resolvedModel.policyFallbackReason));
-      const usage = responseUsage(parsed.messages, response.content, response);
+      applyWebSearchHeaders(reply, search);
+      const usage = responseUsage(llmMessages, response.content, response);
       recordInteraction({
         request,
         route: request.url,
@@ -1991,6 +2043,7 @@ async function handleChatCompletionsRequest(
         status: 'succeeded',
         statusCode: 200,
         provider: response.provider,
+        webSearch: search?.summary,
         response: {
           ...response,
           fallbackReason: response.fallbackReason ?? resolvedModel.policyFallbackReason,
@@ -2011,12 +2064,13 @@ async function handleChatCompletionsRequest(
         text: response.content,
         usage,
         finishReason: response.finishReason,
+        ...(search ? { annotations: chatCompletionAnnotations(response.content, search.results), search: search.meta } : {}),
       });
     }
 
-    const bufferedResponse = isCodexRequest(resolvedModel.model) ? await llm.chat(parsed.messages, sessionOptions) : undefined;
+    const bufferedResponse = isCodexRequest(resolvedModel.model) ? await llm.chat(llmMessages, sessionOptions) : undefined;
     const wireModel = bufferedResponse?.model ?? parsed.model;
-    reply.raw.writeHead(200, buildStreamResponseHeaders(request, bufferedResponse));
+    reply.raw.writeHead(200, { ...buildStreamResponseHeaders(request, bufferedResponse), ...(search?.headers ?? {}) });
 
     const completionId = `chatcmpl_${request.id.replace(/[^a-zA-Z0-9]/g, '')}`;
     const created = Math.floor(Date.now() / 1000);
@@ -2040,7 +2094,7 @@ async function handleChatCompletionsRequest(
     let finalProvider: string | undefined;
     let finalResponse: LLMResponse | undefined;
     try {
-      const stream = bufferedResponse ? bufferedStream(bufferedResponse) : llm.streamChat ? llm.streamChat(parsed.messages, sessionOptions) : null;
+      const stream = bufferedResponse ? bufferedStream(bufferedResponse) : llm.streamChat ? llm.streamChat(llmMessages, sessionOptions) : null;
       if (!stream) throw new Error('Streaming is not available');
       while (true) {
         const next = await stream.next();
@@ -2064,7 +2118,7 @@ async function handleChatCompletionsRequest(
         });
       }
 
-      const usage = responseUsage(parsed.messages, finalText, finalResponse);
+      const usage = responseUsage(llmMessages, finalText, finalResponse);
       recordInteraction({
         request,
         route: request.url,
@@ -2079,14 +2133,20 @@ async function handleChatCompletionsRequest(
         statusCode: 200,
         provider: finalProvider,
         response: finalResponse,
+        webSearch: search?.summary,
       });
       sendChunk({
         id: completionId,
         object: 'chat.completion.chunk',
         created,
         model: wireModel,
-        choices: [{ index: 0, delta: {}, finish_reason: finalResponse?.finishReason ?? 'stop' }],
+        choices: [{
+          index: 0,
+          delta: search ? { annotations: chatCompletionAnnotations(finalText, search.results) } : {},
+          finish_reason: finalResponse?.finishReason ?? 'stop',
+        }],
         usage: null,
+        ...(search ? { search: search.meta } : {}),
       });
       if (parsed.includeUsageChunk) {
         sendChunk({
@@ -2128,6 +2188,7 @@ async function handleChatCompletionsRequest(
         statusCode: http.statusCode,
         llmError: error,
         error: http.message,
+        webSearch: search?.summary,
       });
       sendChunk(
         buildOpenAIError({
@@ -2152,6 +2213,7 @@ async function handleChatCompletionsRequest(
   } catch (error) {
     const http = mapLlmErrorToHttp(error);
     applyErrorHeaders(reply, error);
+    applyWebSearchHeaders(reply, search);
     audit.write({
       type: 'chat.completion.error',
       requestId: request.id,
@@ -2172,6 +2234,7 @@ async function handleChatCompletionsRequest(
       statusCode: http.statusCode,
       llmError: error,
       error: http.message,
+      webSearch: search?.summary,
     });
     return sendError(reply, http.statusCode, {
       message: http.message,
@@ -2213,6 +2276,7 @@ async function handleResponsesRequest(
     });
   }
 
+  let search: PreparedWebSearch | null = null;
   try {
     const resolvedModel = resolveTextModelForApp(access.app, parsed.model);
     if (!resolvedModel) {
@@ -2223,6 +2287,10 @@ async function handleResponsesRequest(
         param: 'model',
       });
     }
+    if (parsed.webSearch) {
+      search = await prepareRequestWebSearch(request, access.app, parsed.messages);
+    }
+    const llmMessages = search?.messages ?? parsed.messages;
     const sessionOptions = buildRequestLlmOptions({
       request,
       reply, appRecord: access.app,
@@ -2245,9 +2313,10 @@ async function handleResponsesRequest(
     });
 
     if (!parsed.stream) {
-      const response = await llm.chat(parsed.messages, sessionOptions);
+      const response = await llm.chat(llmMessages, sessionOptions);
       applyBackendHeaders(reply, withFallbackReason(response, resolvedModel.policyFallbackReason));
-      const usage = responseUsage(parsed.messages, response.content, response);
+      applyWebSearchHeaders(reply, search);
+      const usage = responseUsage(llmMessages, response.content, response);
       recordInteraction({
         request,
         route: request.url,
@@ -2261,6 +2330,7 @@ async function handleResponsesRequest(
         status: 'succeeded',
         statusCode: 200,
         provider: response.provider,
+        webSearch: search?.summary,
         response: {
           ...response,
           fallbackReason: response.fallbackReason ?? resolvedModel.policyFallbackReason,
@@ -2276,12 +2346,17 @@ async function handleResponsesRequest(
         latencyMs: Date.now() - getStartedAt(request),
         details: buildAuditDetailsFromResponse(response),
       });
-      return buildResponsesApiResponse({ model: response.model ?? parsed.model, text: response.content, usage });
+      return buildResponsesApiResponse({
+        model: response.model ?? parsed.model,
+        text: response.content,
+        usage,
+        ...(search ? { annotations: responsesAnnotations(response.content, search.results), search: search.meta } : {}),
+      });
     }
 
-    const bufferedResponse = isCodexRequest(resolvedModel.model) ? await llm.chat(parsed.messages, sessionOptions) : undefined;
+    const bufferedResponse = isCodexRequest(resolvedModel.model) ? await llm.chat(llmMessages, sessionOptions) : undefined;
     const wireModel = bufferedResponse?.model ?? parsed.model;
-    reply.raw.writeHead(200, buildStreamResponseHeaders(request, bufferedResponse));
+    reply.raw.writeHead(200, { ...buildStreamResponseHeaders(request, bufferedResponse), ...(search?.headers ?? {}) });
 
     const responseId = `resp_${request.id.replace(/[^a-zA-Z0-9]/g, '')}`;
     const messageId = `msg_${request.id.replace(/[^a-zA-Z0-9]/g, '')}`;
@@ -2329,7 +2404,7 @@ async function handleResponsesRequest(
     let finalProvider: string | undefined;
     let finalResponse: LLMResponse | undefined;
     try {
-      const stream = bufferedResponse ? bufferedStream(bufferedResponse) : llm.streamChat ? llm.streamChat(parsed.messages, sessionOptions) : null;
+      const stream = bufferedResponse ? bufferedStream(bufferedResponse) : llm.streamChat ? llm.streamChat(llmMessages, sessionOptions) : null;
       if (!stream) throw new Error('Streaming is not available');
       while (true) {
         const next = await stream.next();
@@ -2352,7 +2427,8 @@ async function handleResponsesRequest(
         });
       }
 
-      const usage = responseUsage(parsed.messages, finalText, finalResponse);
+      const usage = responseUsage(llmMessages, finalText, finalResponse);
+      const annotations = search ? responsesAnnotations(finalText, search.results) : [];
       recordInteraction({
         request,
         route: request.url,
@@ -2367,6 +2443,7 @@ async function handleResponsesRequest(
         statusCode: 200,
         provider: finalProvider,
         response: finalResponse,
+        webSearch: search?.summary,
       });
       sendEvent({
         type: 'response.output_text.done',
@@ -2383,7 +2460,7 @@ async function handleResponsesRequest(
         part: {
           type: 'output_text',
           text: finalText,
-          annotations: [],
+          annotations,
         },
       });
       sendEvent({
@@ -2398,7 +2475,7 @@ async function handleResponsesRequest(
             {
               type: 'output_text',
               text: finalText,
-              annotations: [],
+              annotations,
             },
           ],
         },
@@ -2411,6 +2488,7 @@ async function handleResponsesRequest(
           text: finalText,
           usage,
           createdAt,
+          ...(search ? { annotations, search: search.meta } : {}),
         }),
       });
       audit.write({
@@ -2442,6 +2520,7 @@ async function handleResponsesRequest(
         statusCode: http.statusCode,
         llmError: error,
         error: http.message,
+        webSearch: search?.summary,
       });
       sendEvent({
         type: 'error',
@@ -2467,6 +2546,7 @@ async function handleResponsesRequest(
   } catch (error) {
     const http = mapLlmErrorToHttp(error);
     applyErrorHeaders(reply, error);
+    applyWebSearchHeaders(reply, search);
     audit.write({
       type: 'responses.create.error',
       requestId: request.id,
@@ -2487,6 +2567,7 @@ async function handleResponsesRequest(
       statusCode: http.statusCode,
       llmError: error,
       error: http.message,
+      webSearch: search?.summary,
     });
     return sendError(reply, http.statusCode, {
       message: http.message,
@@ -3298,7 +3379,31 @@ app.get('/admin/summary', async (request, reply) => {
     },
     apps: appStore.list().map(sanitizeAdminApp),
     stats: interactions.summary(60),
+    webSearch: webSearch.snapshot(60),
   };
+});
+
+app.get('/admin/search', async (request, reply) => {
+  if (!ensureAdmin(request, reply)) return reply;
+  return { ok: true, webSearch: webSearch.snapshot(200) };
+});
+
+app.post<{ Body: { provider?: string } }>('/admin/search/clear-cooldown', async (request, reply) => {
+  if (!ensureAdminMutation(request, reply)) return reply;
+  const provider = request.body?.provider;
+  if (provider !== undefined && provider !== 'exa' && provider !== 'tavily') {
+    return sendError(reply, 400, { message: 'provider must be "exa" or "tavily"', type: 'invalid_request_error', code: 'invalid_provider' });
+  }
+  webSearch.clearCooldown(provider);
+  audit.write({
+    type: 'admin.search.clear_cooldown',
+    requestId: request.id,
+    route: request.url,
+    statusCode: 200,
+    latencyMs: Date.now() - getStartedAt(request),
+    details: { provider: provider ?? 'all' },
+  });
+  return { ok: true, webSearch: webSearch.snapshot(60) };
 });
 
 app.post('/admin/provider/gemini-api/discover-models', async (request, reply) => {
@@ -4199,6 +4304,7 @@ app.post<{
     codexFallbackEnabled?: boolean;
     codexAccountId?: 'account-1' | 'account-2' | null;
     codexAccountFallbackEnabled?: boolean | null;
+    webSearchEnabled?: boolean;
     allowedModels?: string[];
     sessionNamespace?: string;
     rateLimitPerMinute?: number;
@@ -4209,6 +4315,7 @@ app.post<{
   if (!ensureAdminMutation(request, reply)) return reply;
   const body = request.body ?? {};
   validateCodexAppPolicy(body);
+  validateWebSearchAppPolicy(body);
   // Custom API key field, two modes:
   //  - a full key (e.g. "myapp_ab12…")  → stored verbatim
   //  - a bare prefix ending in "_" (e.g. "esempio_") → a fresh random suffix is appended,
@@ -4242,6 +4349,7 @@ app.post<{
   const created = appStore.create({
     codexEnabled: body.codexEnabled, codexReasoningEffort: body.codexReasoningEffort, codexFallbackEnabled: body.codexFallbackEnabled,
     codexAccountId: body.codexAccountId, codexAccountFallbackEnabled: body.codexAccountFallbackEnabled,
+    webSearchEnabled: body.webSearchEnabled,
     name: String(body.name ?? '').trim() || 'local-app',
     allowedOrigins: Array.isArray(body.allowedOrigins) ? body.allowedOrigins : config.bootstrapApp.allowedOrigins,
     modelAccess,
@@ -4284,6 +4392,7 @@ app.put<{
     codexFallbackEnabled?: boolean;
     codexAccountId?: 'account-1' | 'account-2' | null;
     codexAccountFallbackEnabled?: boolean | null;
+    webSearchEnabled?: boolean;
     allowedModels?: string[];
     sessionNamespace?: string;
     rateLimitPerMinute?: number;
@@ -4293,6 +4402,7 @@ app.put<{
   if (!ensureAdminMutation(request, reply)) return reply;
   const body = request.body ?? {};
   validateCodexAppPolicy(body);
+  validateWebSearchAppPolicy(body);
   if (body.modelAccess !== undefined && body.modelAccess !== 'all' && body.modelAccess !== 'custom') {
     return sendError(reply, 400, {
       message: 'modelAccess must be "all" or "custom"',
@@ -4320,6 +4430,7 @@ app.put<{
   const updated = appStore.update(request.params.id, {
     codexEnabled: body.codexEnabled, codexReasoningEffort: body.codexReasoningEffort, codexFallbackEnabled: body.codexFallbackEnabled,
     codexAccountId: body.codexAccountId, codexAccountFallbackEnabled: body.codexAccountFallbackEnabled,
+    webSearchEnabled: body.webSearchEnabled,
     name: typeof body.name === 'string' ? body.name : undefined,
     allowedOrigins: Array.isArray(body.allowedOrigins) ? body.allowedOrigins : undefined,
     modelAccess,

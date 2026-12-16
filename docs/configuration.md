@@ -138,6 +138,27 @@ configured model, fully outside the Gemini fallback chain. Off by default.
 | `GEMROUTER_OLLAMA_LOCAL_TIMEOUT_MS` | `120000` | Request timeout |
 | `GEMROUTER_OLLAMA_LOCAL_USAGE_PATH` | `data/ollama-local-usage.json` | Persisted daily counters (Pacific reset) |
 
+## Web search
+
+Optional search grounding through free Exa and Tavily allowances. See
+[Web search](web-search.md) for request formats, quota accounting and the console panel.
+
+| Variable | Default | Description |
+|---|---|---|
+| `GEMROUTER_SEARCH_EXA_API_KEY` (or `EXA_API_KEY`) | - | Exa key; the provider is off without it |
+| `GEMROUTER_SEARCH_TAVILY_API_KEY` (or `TAVILY_API_KEY`) | - | Tavily key; the provider is off without it |
+| `GEMROUTER_SEARCH_PROVIDER_ORDER` | `exa,tavily` | Order in which providers are tried |
+| `GEMROUTER_SEARCH_EXA_TYPE` | `auto` | Exa search type passed through to the API |
+| `GEMROUTER_SEARCH_TAVILY_DEPTH` | `basic` | `basic` (1 credit) or `advanced` (2 credits) |
+| `GEMROUTER_SEARCH_EXA_MONTHLY_BUDGET_USD` | `10` | Local monthly Exa budget in USD |
+| `GEMROUTER_SEARCH_TAVILY_MONTHLY_CREDITS` | `1000` | Local monthly Tavily budget in credits |
+| `GEMROUTER_SEARCH_MAX_RESULTS` | `5` | Results per search (1-10) |
+| `GEMROUTER_SEARCH_MAX_SNIPPET_CHARS` | `1200` | Characters kept per result |
+| `GEMROUTER_SEARCH_TIMEOUT_MS` | `12000` | Per-provider timeout |
+| `GEMROUTER_SEARCH_ON_FAILURE` | `error` | `error` (429/503) or `continue` (answer without search) |
+| `GEMROUTER_SEARCH_LEDGER_PATH` | `data/web-search-ledger.json` | Persisted usage counters and recent searches |
+| `GEMROUTER_SEARCH_EXA_BASE_URL` / `GEMROUTER_SEARCH_TAVILY_BASE_URL` | official APIs | Endpoint overrides (tests) |
+
 ## Outbound proxy
 
 Managed proxy pool for non-bypassed upstreams. Off by default and **not yet applied** to

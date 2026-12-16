@@ -21,6 +21,8 @@ import type { OllamaRouterConfig } from './llm/providers/ollama/client.js';
 import type { OllamaLocalConfig } from './llm/providers/ollama-local/client.js';
 import type { AgnesConfig } from './llm/providers/agnes/client.js';
 import { readCodexConfig, type CodexConfig } from './codex/config.js';
+import { readWebSearchConfig } from './search/config.js';
+import type { WebSearchConfig } from './search/types.js';
 
 export interface BootstrapAppConfig {
   name: string;
@@ -62,6 +64,8 @@ export interface RuntimeConfig {
   ollama: OllamaRouterConfig;
   ollamaLocal: OllamaLocalConfig;
   agnes: AgnesConfig;
+  /** External web search (Exa/Tavily) injected as context for `:search` requests. */
+  webSearch: WebSearchConfig;
   llmRouting: {
     backendOrder: LLMBackendId[];
     /** Hard ceiling for the whole request across all backends/fallbacks. */
@@ -696,6 +700,7 @@ export function loadConfig(
       videoPollMs: readNumber(env, 12_000, 'GEMROUTER_AGNES_VIDEO_POLL_MS'),
       usageStorePath: path.resolve(rootDir, pick(env, 'GEMROUTER_AGNES_USAGE_PATH') ?? 'data/agnes-usage.json'),
     },
+    webSearch: readWebSearchConfig(env, rootDir),
     llmRouting: {
       backendOrder: [...effectiveBackendOrder.filter((id) => id !== 'codex'), ...(codex.enabled ? ['codex' as const] : [])],
       requestDeadlineMs: readNumber(env, 75_000, 'GEMROUTER_REQUEST_DEADLINE_MS'),

@@ -3,6 +3,8 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+import type { WebSearchInteractionSummary } from '../search/types.js';
+
 interface UsageSummary {
   prompt_tokens: number;
   completion_tokens: number;
@@ -49,6 +51,8 @@ export interface InteractionRecord {
     availableAfter?: string | null;
     availableAfterSource?: 'retry-after' | 'upstream-rate-limit' | 'pacific-reset' | 'high-demand' | '429-backoff' | 'daily-depleted' | null;
   }>;
+  /** Present when the request asked for web search (`:search` / web_search). */
+  webSearch?: WebSearchInteractionSummary;
   feedback?: 'good' | 'bad';
   feedbackNotes?: string;
   error?: string;
@@ -99,6 +103,7 @@ interface RecordInteractionInput {
   finishReason?: InteractionRecord['finishReason'];
   policyFallbackReason?: string;
   fallbackAttempts?: InteractionRecord['fallbackAttempts'];
+  webSearch?: WebSearchInteractionSummary;
   error?: string;
 }
 
@@ -168,6 +173,7 @@ export class InteractionStore {
       finishReason: input.finishReason,
       policyFallbackReason: input.policyFallbackReason,
       fallbackAttempts: input.fallbackAttempts,
+      ...(input.webSearch ? { webSearch: input.webSearch } : {}),
       error: input.error,
     };
     this.state.interactions.unshift(record);

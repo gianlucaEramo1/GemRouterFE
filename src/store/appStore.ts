@@ -19,6 +19,8 @@ export interface ApiAppRecord {
   codexFallbackEnabled?: boolean;
   codexAccountId?: AppCodexAccountId;
   codexAccountFallbackEnabled?: boolean;
+  /** Allows `:search` / web_search requests (Exa/Tavily) for this app. */
+  webSearchEnabled?: boolean;
   sessionNamespace: string;
   rateLimitPerMinute: number;
   maxConcurrency: number;
@@ -28,6 +30,7 @@ export interface ApiAppRecord {
 }
 
 interface CreateAppInput {
+  webSearchEnabled?: boolean;
   codexEnabled?: boolean;
   codexReasoningEffort?: string;
   codexFallbackEnabled?: boolean;
@@ -44,6 +47,7 @@ interface CreateAppInput {
 }
 
 interface UpdateAppInput {
+  webSearchEnabled?: boolean;
   codexEnabled?: boolean;
   codexReasoningEffort?: string;
   codexFallbackEnabled?: boolean;
@@ -227,6 +231,7 @@ export class AppStore {
       codexEnabled: input.codexEnabled === true,
       codexReasoningEffort: input.codexReasoningEffort ?? 'high',
       codexFallbackEnabled: input.codexFallbackEnabled !== false,
+      webSearchEnabled: input.webSearchEnabled === true,
       sessionNamespace: sanitizeSegment(input.sessionNamespace),
       rateLimitPerMinute: Math.max(0, input.rateLimitPerMinute),
       maxConcurrency: Math.max(0, input.maxConcurrency),
@@ -415,6 +420,7 @@ export class AppStore {
     }
     if (typeof input.codexEnabled === 'boolean') current.codexEnabled = input.codexEnabled;
     if (typeof input.codexFallbackEnabled === 'boolean') current.codexFallbackEnabled = input.codexFallbackEnabled;
+    if (typeof input.webSearchEnabled === 'boolean') current.webSearchEnabled = input.webSearchEnabled;
     applyCodexAccountPolicy(current, input);
     if (input.codexReasoningEffort !== undefined) {
       current.codexReasoningEffort = input.codexReasoningEffort;
@@ -459,6 +465,7 @@ export class AppStore {
             codexEnabled: app.codexEnabled === true
               && (app.codexAccountId === undefined || app.codexAccountId === null || isCodexAccountId(app.codexAccountId)),
             codexFallbackEnabled: app.codexFallbackEnabled !== false,
+            webSearchEnabled: app.webSearchEnabled === true,
             codexAccountId: isCodexAccountId(app.codexAccountId) ? app.codexAccountId : undefined,
             codexAccountFallbackEnabled: typeof app.codexAccountFallbackEnabled === 'boolean' ? app.codexAccountFallbackEnabled : undefined,
             codexReasoningEffort: isCodexReasoningEffort(app.codexReasoningEffort) ? app.codexReasoningEffort : 'high',

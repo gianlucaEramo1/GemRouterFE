@@ -233,19 +233,38 @@ function normalizeLooseJson(text: string): string {
   return normalized.trim();
 }
 
-function tryNormalizeJsonPayload(text: string, profile?: SemanticProfile): string | null {
+function tryNormalizeJsonPayload(
+  text: string,
+  profile?: SemanticProfile,
+  options?: { embeddedObjectsOnly?: boolean },
+): string | null {
   const raw = stripAssistantPrefix(stripThinkBlocks(text)).trim();
   const fenced = unwrapSingleFence(raw).trim();
+  const extracted = extractBalancedJson(fenced);
+  const fencedIsJsonShaped = /^(?:json\s*)?[{\[]/i.test(fenced);
+  // A ```json block inside prose is an explicit payload, arrays included: a client that asks
+  // for JSON only in its prompt still gets it when the model adds a sentence around the block.
+  const jsonBlock = options?.embeddedObjectsOnly ? fenced.match(/```json\b\s*([\s\S]*?)```/i)?.[1]?.trim() ?? '' : '';
+  // `explicit`: the reply itself presents this text as its JSON payload.
   const candidates = [
-    fenced,
-    extractBalancedJson(fenced) ?? '',
-    normalizeLooseJson(fenced),
-    normalizeLooseJson(extractBalancedJson(fenced) ?? fenced),
-  ].filter(Boolean);
+    { text: fenced, explicit: true },
+    { text: extracted ?? '', explicit: extracted === fenced },
+    { text: jsonBlock, explicit: true },
+    { text: jsonBlock ? normalizeLooseJson(jsonBlock) : '', explicit: true },
+    { text: normalizeLooseJson(fenced), explicit: fencedIsJsonShaped },
+    { text: normalizeLooseJson(extracted ?? fenced), explicit: extracted === null ? fencedIsJsonShaped : extracted === fenced },
+  ].filter((candidate) => candidate.text);
 
   for (const candidate of candidates) {
     try {
-      const parsed = sanitizeParsedJsonValue(JSON.parse(candidate));
+      const parsed = sanitizeParsedJsonValue(JSON.parse(candidate.text));
+      // Without an explicit JSON response format, a bracketed fragment inside prose
+      // (a "[1]" citation, "[draft]", "[ ]") is not a payload: only a whole-reply value,
+      // a ```json block or an embedded object is.
+      if (options?.embeddedObjectsOnly && !candidate.explicit
+        && (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))) {
+        continue;
+      }
       const aligned = alignJsonActionWithText(parsed);
       return JSON.stringify(applyJsonActionPolicy(aligned, profile));
     } catch {
@@ -462,7 +481,7 @@ export function normalizeSemanticOutput(
 ): string {
   const partial = options?.partial === true;
   if (!partial && (profile?.outputMode === 'json' || looksLikeJsonPayload(text))) {
-    const normalizedJson = tryNormalizeJsonPayload(text, profile);
+    const normalizedJson = tryNormalizeJsonPayload(text, profile, { embeddedObjectsOnly: profile?.outputMode !== 'json' });
     if (normalizedJson) {
       return formatJsonForPresentation(normalizedJson, profile?.jsonPresentation);
     }
